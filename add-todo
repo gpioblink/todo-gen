@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+REPO_SLUG=${REPO_SLUG:-gpioblink/todo-private}
+PROJECT_OWNER=${PROJECT_OWNER:-gpioblink}
+PROJECT_NUMBER=${PROJECT_NUMBER:-6}
+DEFAULT_ASSIGNEE=${DEFAULT_ASSIGNEE:-gpioblink}
+DEFAULT_MILESTONE_SPEC=${DEFAULT_MILESTONE_SPEC:-1w}
+DEFAULT_DURATION=${DEFAULT_DURATION:-3h}
+PROJECT_DURATION_FIELD_NAME=${PROJECT_DURATION_FIELD_NAME:-duration}
+
+usage() {
+  cat <<'EOF'
+Usage: add-todo [options] <title>
+
+Creates a new issue in the configured GitHub repository.
+
+Options:
+  -b, --body TEXT          Issue body text.
+      --body-file PATH     Read issue body from file.
+  -l, --label LIST         Comma-separated labels to apply.
+  -a, --assignee LIST      Comma-separated assignees to request.
+  -m, --milestone SPEC     Milestone selector (e.g. 1w, 2w, or explicit title).
+  -d, --duration VALUE     Estimated duration to set on the project (default: 3h).
+  -w, --web                Open the created issue in the browser.
+  -h, --help               Show this help message.
+
+Environment overrides:
+  REPO_SLUG                Repository slug to target (default: gpioblink/todo-private)
+  PROJECT_OWNER            Owner of the project to update (default: gpioblink)
+  PROJECT_NUMBER           Project number to update (default: 6)
+  DEFAULT_ASSIGNEE         Default assignee login (default: gpioblink)
+  DEFAULT_MILESTONE_SPEC   Default milestone selector (default: 1w)
+  DEFAULT_DURATION         Default duration string (default: 3h)
+  PROJECT_DURATION_FIELD_NAME Project field name to update (default: duration)
+EOF
+}
+
+require_commands() {
+  for cmd in gh jq; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "error: required command '$cmd' not found in PATH" >&2
+      exit 1
+    fi
+  done
+}
+
+parse_milestone_spec() {
+  local spec=$1
+  if [[ $spec =~ ^[0-9]+[dw]$ ]]; then
+    local amount unit days
+    amount=${spec::-1}
+    unit=${spec: -1}
+    if [[ $unit == "d" ]]; then
+      days=$amount
+    else
+      days=$((amount * 7))
+    fi
+    echo "$days"
+    return 0
+  fi
+  echo ""
+}
+
+choose_milestone() {
+  local spec=$1
+  local milestones_json
+  if ! milestones_json=$(gh api "repos/$REPO_SLUG/milestones?state=open&per_page=100" --paginate); then
+    echo "warning: failed to fetch milestones; skipping milestone assignment." >&2
+    echo ""
+    return 0
+  fi
+
+  if [[ -z $spec ]]; then
+    echo ""
+    return 0
+  fi
+
+  local span_days
+  span_days=$(parse_milestone_spec "$spec")
+  if [[ -n $span_days ]]; then
+    local cutoff_ts
+    local best_title=""
+    local best_ts=0
+    cutoff_ts=$(date -d "today + ${span_days} days" +%s)
+    while IFS= read -r milestone; do
+      local due_on due_ts title
+      title=$(jq -r '.title' <<<"$milestone")
+      due_on=$(jq -r '.due_on' <<<"$milestone")
+      due_ts=$(date -d "$due_on" +%s 2>/dev/null || echo 0)
+      if (( due_ts == 0 )); then
+        continue
+      fi
+      if (( due_ts <= cutoff_ts && due_ts >= best_ts )); then
+        best_ts=$due_ts
+        best_title=$title
+      fi
+    done < <(printf '%s\n' "$milestones_json" | jq -c '.[] | select(.due_on != null)')
+    if [[ -n $best_title ]]; then
+      echo "$best_title"
+      return 0
+    fi
+    echo ""
+    return 0
+  fi
+
+  local exact_title
+  exact_title=$(printf '%s\n' "$milestones_json" | jq -r --arg title "$spec" '.[] | select(.title == $title) | .title' | head -n1)
+  echo "$exact_title"
+}
+
+normalize_duration() {
+  local input=$1
+  if [[ -z $input ]]; then
+    echo ""
+    return
+  fi
+  echo "$input"
+}
+
+ensure_project_field_ids() {
+  local project_info
+  if ! project_info=$(gh api graphql -f query='
+    query($login: String!, $number: Int!) {
+      user(login: $login) {
+        projectV2(number: $number) {
+          id
+          fields(first: 50) {
+            nodes {
+              __typename
+              ... on ProjectV2FieldCommon {
+                id
+                name
+                dataType
+              }
+            }
+          }
+        }
+      }
+    }
+  ' -F login="$PROJECT_OWNER" -F number="$PROJECT_NUMBER"); then
+    echo "warning: failed to query project metadata; skipping project update." >&2
+    return 1
+  fi
+
+  local project_id
+  project_id=$(jq -r '.data.user.projectV2.id' <<<"$project_info")
+  if [[ $project_id == "null" || -z $project_id ]]; then
+    echo "error: failed to resolve project $PROJECT_OWNER/$PROJECT_NUMBER" >&2
+    return 1
+  fi
+
+  local field_id field_type
+  field_id=$(jq -r --arg name "$PROJECT_DURATION_FIELD_NAME" '.data.user.projectV2.fields.nodes[] | select(.name == $name) | .id' <<<"$project_info")
+  field_type=$(jq -r --arg name "$PROJECT_DURATION_FIELD_NAME" '.data.user.projectV2.fields.nodes[] | select(.name == $name) | .dataType' <<<"$project_info")
+
+  if [[ -z $field_id || $field_id == "null" ]]; then
+    # Attempt alternate known name
+    field_id=$(jq -r '.data.user.projectV2.fields.nodes[] | select(.name == "所要時間見積もり") | .id' <<<"$project_info")
+    field_type=$(jq -r '.data.user.projectV2.fields.nodes[] | select(.name == "所要時間見積もり") | .dataType' <<<"$project_info")
+  fi
+
+  if [[ -z $field_id || $field_id == "null" ]]; then
+    echo "warning: could not find duration field '$PROJECT_DURATION_FIELD_NAME' on project. Skipping project field update." >&2
+    printf '%s\t%s\t%s\n' "$project_id" "" ""
+    return 0
+  fi
+
+  printf '%s\t%s\t%s\n' "$project_id" "$field_id" "$field_type"
+}
+
+find_project_item_id() {
+  local issue_node_id=$1
+  local cursor=""
+  while :; do
+    local response
+    if ! response=$(gh api graphql -f query='
+      query($login: String!, $number: Int!, $after: String) {
+        user(login: $login) {
+          projectV2(number: $number) {
+            items(first: 50, after: $after) {
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
+              nodes {
+                id
+                content {
+                  __typename
+                  ... on Issue { id }
+                  ... on DraftIssue { id }
+                  ... on PullRequest { id }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ' -F login="$PROJECT_OWNER" -F number="$PROJECT_NUMBER" -F after="$cursor"); then
+      return 1
+    fi
+
+    local item_id
+    item_id=$(jq -r --arg content "$issue_node_id" '.data.user.projectV2.items.nodes[] | select(.content.id == $content) | .id' <<<"$response")
+    if [[ -n $item_id && $item_id != "null" ]]; then
+      echo "$item_id"
+      return 0
+    fi
+
+    local has_next
+    has_next=$(jq -r '.data.user.projectV2.items.pageInfo.hasNextPage' <<<"$response")
+    if [[ $has_next != "true" ]]; then
+      break
+    fi
+    cursor=$(jq -r '.data.user.projectV2.items.pageInfo.endCursor' <<<"$response")
+    if [[ -z $cursor || $cursor == "null" ]]; then
+      break
+    fi
+  done
+  echo ""
+}
+
+update_project_duration() {
+  local project_id=$1
+  local item_id=$2
+  local field_id=$3
+  local field_type=$4
+  local duration_value=$5
+
+  if [[ -z $item_id ]]; then
+    return 0
+  fi
+  if [[ -z $field_id ]]; then
+    return 0
+  fi
+
+  if [[ $field_type == "NUMBER" ]]; then
+    if [[ $duration_value =~ ^([0-9]+)([hm])$ ]]; then
+      duration_value=${BASH_REMATCH[1]}
+    fi
+    if ! [[ $duration_value =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      echo "warning: duration value '$duration_value' incompatible with numeric field; skipping update." >&2
+      return 0
+    fi
+    if ! gh api graphql -f query='
+      mutation($project: ID!, $item: ID!, $field: ID!, $num: Float!) {
+        updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {number: $num}}) {
+          projectV2Item { id }
+        }
+      }
+    ' -F project="$project_id" -F item="$item_id" -F field="$field_id" -F num="$duration_value" >/dev/null; then
+      echo "warning: failed to update project duration field." >&2
+    fi
+  else
+    if ! gh api graphql -f query='
+      mutation($project: ID!, $item: ID!, $field: ID!, $text: String!) {
+        updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {text: $text}}) {
+          projectV2Item { id }
+        }
+      }
+    ' -F project="$project_id" -F item="$item_id" -F field="$field_id" -F text="$duration_value" >/dev/null; then
+      echo "warning: failed to update project duration field." >&2
+    fi
+  fi
+}
+
+add_issue_to_project() {
+  local issue_node_id=$1
+  local duration_value=$2
+
+  local project_data
+  if ! project_data=$(ensure_project_field_ids); then
+    return 1
+  fi
+
+  local project_id field_id field_type
+  project_id=$(awk 'NR==1 {print $1}' <<<"$project_data")
+  field_id=$(awk 'NR==1 {print $2}' <<<"$project_data")
+  field_type=$(awk 'NR==1 {print $3}' <<<"$project_data")
+
+  local add_response
+  add_response=$(gh api graphql -f query='
+    mutation($project: ID!, $content: ID!) {
+      addProjectV2ItemById(input: {projectId: $project, contentId: $content}) {
+        item { id }
+      }
+    }
+  ' -F project="$project_id" -F content="$issue_node_id" 2>/tmp/gh_project_add_error.log) || true
+
+  local item_id=""
+  if [[ -s /tmp/gh_project_add_error.log ]]; then
+    local err_msg
+    err_msg=$(< /tmp/gh_project_add_error.log)
+    rm -f /tmp/gh_project_add_error.log
+    if grep -q "already exists" <<<"$err_msg"; then
+      if ! item_id=$(find_project_item_id "$issue_node_id"); then
+        item_id=""
+      fi
+    else
+      echo "$err_msg" >&2
+      return 1
+    fi
+  else
+    rm -f /tmp/gh_project_add_error.log
+    item_id=$(jq -r '.data.addProjectV2ItemById.item.id' <<<"$add_response")
+  fi
+
+  if [[ -z $item_id || $item_id == "null" ]]; then
+    if ! item_id=$(find_project_item_id "$issue_node_id"); then
+      item_id=""
+    fi
+  fi
+
+  local normalized_duration
+  normalized_duration=$(normalize_duration "$duration_value")
+  if [[ -z $normalized_duration ]]; then
+    return 0
+  fi
+
+  update_project_duration "$project_id" "$item_id" "$field_id" "$field_type" "$normalized_duration"
+}
+
+main() {
+  require_commands
+
+  local body=""
+  local body_file=""
+  local labels=""
+  local assignees=""
+  local milestone=""
+  local milestone_spec=""
+  local duration="$DEFAULT_DURATION"
+  local open_web="0"
+  local positional=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -b|--body)
+        [[ $# -ge 2 ]] || { echo "error: --body requires an argument" >&2; exit 1; }
+        body=$2
+        shift 2
+        ;;
+      --body-file)
+        [[ $# -ge 2 ]] || { echo "error: --body-file requires a path" >&2; exit 1; }
+        body_file=$2
+        shift 2
+        ;;
+      -l|--label)
+        [[ $# -ge 2 ]] || { echo "error: --label requires a comma-separated list" >&2; exit 1; }
+        labels=$2
+        shift 2
+        ;;
+      -a|--assignee)
+        [[ $# -ge 2 ]] || { echo "error: --assignee requires a comma-separated list" >&2; exit 1; }
+        assignees=$2
+        shift 2
+        ;;
+      -m|--milestone)
+        [[ $# -ge 2 ]] || { echo "error: --milestone requires a title" >&2; exit 1; }
+        milestone_spec=$2
+        shift 2
+        ;;
+      -d|--duration)
+        [[ $# -ge 2 ]] || { echo "error: --duration requires a value" >&2; exit 1; }
+        duration=$2
+        shift 2
+        ;;
+      -w|--web)
+        open_web="1"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        echo "error: unknown option: $1" >&2
+        usage >&2
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ $# -gt 0 ]]; then
+    positional+=("$@")
+  fi
+
+  if [[ ${#positional[@]} -eq 0 ]]; then
+    echo "error: issue title is required" >&2
+    usage >&2
+    exit 1
+  fi
+
+  local title=${positional[0]}
+
+  if [[ -n $body && -n $body_file ]]; then
+    echo "error: --body and --body-file cannot be used together" >&2
+    exit 1
+  fi
+
+  if [[ -n $body_file && ! -f $body_file ]]; then
+    echo "error: body file not found: $body_file" >&2
+    exit 1
+  fi
+
+  if [[ -z $assignees ]]; then
+    assignees=$DEFAULT_ASSIGNEE
+  fi
+
+  if [[ -z $milestone_spec ]]; then
+    milestone_spec=$DEFAULT_MILESTONE_SPEC
+  fi
+
+  if [[ -z $milestone && -n $milestone_spec ]]; then
+    milestone=$(choose_milestone "$milestone_spec")
+    if [[ -z $milestone ]]; then
+      echo "warning: no milestone matched spec '$milestone_spec'; the issue will have no milestone." >&2
+    fi
+  fi
+
+  local cmd=(gh issue create --repo "$REPO_SLUG" --title "$title")
+
+  if [[ -n $body ]]; then
+    cmd+=(--body "$body")
+  elif [[ -n $body_file ]]; then
+    cmd+=(--body-file "$body_file")
+  else
+    cmd+=("--body" "")
+  fi
+
+  if [[ -n $labels ]]; then
+    cmd+=(--label "$labels")
+  fi
+
+  if [[ -n $assignees ]]; then
+    cmd+=(--assignee "$assignees")
+  fi
+
+  if [[ -n $milestone ]]; then
+    cmd+=(--milestone "$milestone")
+  fi
+
+  local issue_json
+  local issue_output
+  if ! issue_output=$("${cmd[@]}" 2>/tmp/gh_issue_error.log); then
+    local exit_code=$?
+    if [[ -s /tmp/gh_issue_error.log ]]; then
+      cat /tmp/gh_issue_error.log >&2
+    fi
+    rm -f /tmp/gh_issue_error.log
+    exit $exit_code
+  fi
+  if [[ -s /tmp/gh_issue_error.log ]]; then
+    cat /tmp/gh_issue_error.log >&2
+  fi
+  rm -f /tmp/gh_issue_error.log
+
+  local issue_url issue_number issue_node
+  issue_url=$(printf '%s\n' "$issue_output" | tail -n1)
+  if [[ -z $issue_url ]]; then
+    echo "error: could not determine issue url from gh output" >&2
+    exit 1
+  fi
+  issue_number=${issue_url##*/}
+  issue_number=${issue_number##*#}
+  if [[ -z $issue_number ]]; then
+    echo "error: could not determine issue number from url $issue_url" >&2
+    exit 1
+  fi
+  if ! issue_node=$(gh issue view "$issue_number" --repo "$REPO_SLUG" --json id --jq '.id'); then
+    echo "warning: failed to fetch issue node id; skipping project update." >&2
+    issue_node=""
+  fi
+
+  add_issue_to_project "$issue_node" "$duration" || true
+
+  if [[ $open_web == "1" ]]; then
+    gh issue view "$issue_number" --repo "$REPO_SLUG" --web >/dev/null
+  fi
+
+  echo "$issue_url"
+}
+
+main "$@"
